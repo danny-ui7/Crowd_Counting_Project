@@ -1,0 +1,6 @@
+streamlit
+ultralytics
+Pillow
+numpy
+pandas
+plotly
