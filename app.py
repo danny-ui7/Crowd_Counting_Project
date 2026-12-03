@@ -4,8 +4,6 @@ import streamlit as st
 from ultralytics import YOLO
 from PIL import Image
 import numpy as np
-import pandas as pd
-import plotly.express as px
 
 
 st.set_page_config(
@@ -63,12 +61,36 @@ st.markdown(
 def load_model():
     return YOLO("yolov8n.pt")
 
-
 st.sidebar.title("CROWD ANALYTICS")
 st.sidebar.markdown("---")
 st.sidebar.subheader("Settings")
 capacity = st.sidebar.number_input("Venue capacity", min_value=1, value=200)
-st.sidebar.info("Upload a crowd photograph to start AI analysis.")
+alert_threshold = st.sidebar.slider(
+    "Overcrowding alert threshold (%)",
+    min_value=50,
+    max_value=100,
+    value=80,
+    step=5,
+    help="Show an alert when estimated occupancy reaches this percentage of venue capacity.",
+)
+confidence_threshold = st.sidebar.slider(
+    "Detection confidence threshold",
+    min_value=0.05,
+    max_value=0.5,
+    value=0.1,
+    step=0.05,
+    help="Lower values may detect more people, but can include false detections.",
+)
+image_size = st.sidebar.select_slider(
+    "Inference image size",
+    options=[640, 960, 1280, 1600],
+    value=1280,
+    help="Larger sizes can help detect smaller or distant people, but take longer.",
+)
+iou_threshold = st.sidebar.slider(
+    "NMS IoU threshold", min_value=0.3, max_value=0.9, value=0.7, step=0.05
+)
+st.sidebar.info("Upload a crowd photograph and click ANALYZE CROWD to start.")
 
 st.markdown(
     """
@@ -108,7 +130,14 @@ with left:
             with st.spinner("YOLO AI is detecting people..."):
                 model = load_model()
                 results = model.predict(
-                    np.array(original)[:, :, ::-1], classes=[0], conf=0.25, verbose=False
+                    source=np.array(original),
+                    classes=[0],
+                    conf=confidence_threshold,
+                    imgsz=image_size,
+                    iou=iou_threshold,
+                    max_det=1000,
+                    augment=True,
+                    verbose=False,
                 )
 
                 boxes = results[0].boxes
@@ -152,11 +181,17 @@ with right:
         metric1.metric("TOTAL CROWD", count)
         metric2.metric("OCCUPANCY", f"{occupancy:.1f}%")
 
-        if occupancy >= 80:
-            st.error("HIGH CROWD ALERT")
+        if occupancy >= alert_threshold:
+            st.error(
+                f"🚨 OVERCROWDING ALERT — {count} people in a {capacity}-person "
+                f"venue ({occupancy:.1f}% full). Reduce or pause entry."
+            )
             density = "High"
-        elif occupancy >= 50:
-            st.warning("MEDIUM CROWD")
+        elif occupancy >= alert_threshold * 0.75:
+            st.warning(
+                f"Crowd approaching alert level: {occupancy:.1f}% full. "
+                f"Alert starts at {alert_threshold}%."
+            )
             density = "Medium"
         else:
             st.success("LOW CROWD")
@@ -165,11 +200,14 @@ with right:
         st.write("Crowd Capacity Usage")
         st.progress(min(occupancy / 100, 1.0))
         st.metric("Crowd Density", density)
-        st.write("Detection Confidence")
         avg_confidence = (
             float(np.mean(data["confidence"])) * 100 if count else 0
         )
-        st.metric("Average Confidence", f"{avg_confidence:.1f}%")
+        st.metric(
+            "Overall Detection Confidence",
+            f"{avg_confidence:.1f}%",
+            help="Average confidence across all detected people.",
+        )
     else:
         st.info("Upload an image and click ANALYZE CROWD to see results.")
 
@@ -192,47 +230,64 @@ if "analysis" in st.session_state:
 
     with graph1:
         st.write("People Distribution by Zone")
-        zone_df = pd.DataFrame(
-            {"Zone": list(data["zones"]), "People": list(data["zones"].values())}
-        )
-        fig1 = px.bar(
-            zone_df,
-            x="Zone",
-            y="People",
-            color="Zone",
-            color_discrete_sequence=["#32d6ff", "#a78bfa", "#fb7185"],
-        )
-        fig1.update_layout(
-            template="plotly_white",
-            paper_bgcolor="rgba(255,255,255,0)",
-            plot_bgcolor="rgba(255,255,255,0)",
-            font_color="#283452",
-            showlegend=False,
-        )
-        st.plotly_chart(fig1, use_container_width=True)
+        for zone, people in data["zones"].items():
+            st.write(f"**{zone}: {people} people**")
+            st.progress(people / max(count, 1))
 
     with graph2:
-        st.write("Detection Confidence")
+        st.write("Detection Confidence Distribution")
         if len(data["confidence"]):
-            confidence_df = pd.DataFrame(
-                {
-                    "Person": range(1, len(data["confidence"]) + 1),
-                    "Confidence (%)": data["confidence"] * 100,
-                }
-            )
-            fig2 = px.bar(
-                confidence_df,
-                x="Person",
-                y="Confidence (%)",
-                color_discrete_sequence=["#32d6ff"],
-            )
-            fig2.update_layout(
-                template="plotly_white",
-                paper_bgcolor="rgba(255,255,255,0)",
-                plot_bgcolor="rgba(255,255,255,0)",
-                font_color="#283452",
-            )
-            st.plotly_chart(fig2, use_container_width=True)
+            confidence_bins = [
+                ("0–20%", 0.0, 0.2),
+                ("20–40%", 0.2, 0.4),
+                ("40–60%", 0.4, 0.6),
+                ("60–80%", 0.6, 0.8),
+                ("80–100%", 0.8, 1.01),
+            ]
+            bin_counts = []
+            for label, lower, upper in confidence_bins:
+                detections = sum(
+                    lower <= float(score) < upper for score in data["confidence"]
+                )
+                bin_counts.append(detections)
+
+            chart_width, chart_height = 560, 280
+            chart_left, chart_top, chart_bottom = 52, 24, 220
+            chart_plot_height = chart_bottom - chart_top
+            chart_max = max(bin_counts) or 1
+            chart_parts = [
+                f'<svg viewBox="0 0 {chart_width} {chart_height}" '
+                'role="img" aria-label="Detection counts by confidence range" '
+                'style="width:100%;height:auto;font-family:Arial,sans-serif">'
+            ]
+            for tick in range(5):
+                tick_value = round(chart_max * tick / 4)
+                y = chart_bottom - chart_plot_height * tick / 4
+                chart_parts.append(
+                    f'<line x1="{chart_left}" y1="{y:.1f}" x2="540" y2="{y:.1f}" '
+                    'stroke="#dfe5f2" stroke-width="1" />'
+                    f'<text x="42" y="{y + 4:.1f}" text-anchor="end" '
+                    f'font-size="12" fill="#52617b">{tick_value}</text>'
+                )
+            bar_width, gap = 58, 34
+            for index, ((label, _lower, _upper), value) in enumerate(
+                zip(confidence_bins, bin_counts)
+            ):
+                x = chart_left + 17 + index * (bar_width + gap)
+                bar_height = chart_plot_height * value / chart_max
+                y = chart_bottom - bar_height
+                chart_parts.append(
+                    f'<rect x="{x}" y="{y:.1f}" width="{bar_width}" '
+                    f'height="{bar_height:.1f}" rx="7" fill="#7653d6" />'
+                    f'<text x="{x + bar_width / 2}" y="{max(y - 7, 14):.1f}" '
+                    f'text-anchor="middle" font-size="13" font-weight="700" '
+                    f'fill="#25245d">{value}</text>'
+                    f'<text x="{x + bar_width / 2}" y="244" text-anchor="middle" '
+                    f'font-size="12" fill="#52617b">{label}</text>'
+                )
+            chart_parts.append("</svg>")
+            st.markdown("".join(chart_parts), unsafe_allow_html=True)
+            st.caption("Number of detected people in each confidence range.")
         else:
             st.info("No people detected.")
 
